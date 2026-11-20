@@ -2138,6 +2138,7 @@ static int md_snapshot_chunk_state(struct mm_struct *mm, unsigned int cpu,
 				   struct md_pte_sync_detail *detail)
 {
 	struct md_arena_meta *arena;
+	unsigned long irqflags;
 	u32 start_page;
 	u32 end_page;
 	u32 page;
@@ -2161,14 +2162,14 @@ static int md_snapshot_chunk_state(struct mm_struct *mm, unsigned int cpu,
 			 start_page + md_current_chunk_pages());
 
 	MD_TIME_START(snapshot_lock_wait, "pte_sync_snapshot_lock_wait");
-	spin_lock(&arena->lock);
+	spin_lock_irqsave(&arena->lock, irqflags);
 	MD_DETAIL_ADD(detail, snapshot_lock_wait_cycles,
 		      MD_TIME_END(snapshot_lock_wait));
 	MD_TIME_START(snapshot_lock_hold, "pte_sync_snapshot_lock_hold");
 	if (arena->chunk_gen[chunk] <= last_seen) {
 		MD_DETAIL_ADD(detail, snapshot_lock_hold_cycles,
 			      MD_TIME_END(snapshot_lock_hold));
-		spin_unlock(&arena->lock);
+		spin_unlock_irqrestore(&arena->lock, irqflags);
 		rcu_read_unlock();
 		return 1;
 	}
@@ -2185,7 +2186,7 @@ static int md_snapshot_chunk_state(struct mm_struct *mm, unsigned int cpu,
 	MD_DETAIL_ADD(detail, snapshot_loop_cycles, MD_TIME_END(snapshot_loop));
 	MD_DETAIL_ADD(detail, snapshot_lock_hold_cycles,
 		      MD_TIME_END(snapshot_lock_hold));
-	spin_unlock(&arena->lock);
+	spin_unlock_irqrestore(&arena->lock, irqflags);
 	rcu_read_unlock();
 
 	*out_start_page = start_page;
@@ -2384,6 +2385,7 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 {
 	struct md_pte_delta_run *runs;
 	struct md_arena_meta *arena;
+	unsigned long irqflags;
 	u64 first_serial;
 	u64 next_serial;
 	u64 serial;
@@ -2402,9 +2404,9 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 		return -ENOENT;
 	}
 
-	spin_lock(&arena->lock);
+	spin_lock_irqsave(&arena->lock, irqflags);
 	if (last_seen < arena->delta_loss_seq) {
-		spin_unlock(&arena->lock);
+		spin_unlock_irqrestore(&arena->lock, irqflags);
 		rcu_read_unlock();
 		MD_DETAIL_INC(detail, delta_fallbacks);
 		MD_DETAIL_INC(detail, delta_lost_fallbacks);
@@ -2433,7 +2435,7 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 			continue;
 		if (run->start_page >= nr_pages ||
 		    run->nr_pages > nr_pages - run->start_page) {
-			spin_unlock(&arena->lock);
+			spin_unlock_irqrestore(&arena->lock, irqflags);
 			rcu_read_unlock();
 			MD_DETAIL_INC(detail, delta_fallbacks);
 			MD_DETAIL_ADD(detail, scan_cycles, MD_TIME_END(scan));
@@ -2441,7 +2443,7 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 		}
 		wanted++;
 	}
-	spin_unlock(&arena->lock);
+	spin_unlock_irqrestore(&arena->lock, irqflags);
 	rcu_read_unlock();
 
 	if (!wanted) {
@@ -2464,9 +2466,9 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 		return -ENOENT;
 	}
 
-	spin_lock(&arena->lock);
+	spin_lock_irqsave(&arena->lock, irqflags);
 	if (last_seen < arena->delta_loss_seq) {
-		spin_unlock(&arena->lock);
+		spin_unlock_irqrestore(&arena->lock, irqflags);
 		rcu_read_unlock();
 		kfree(runs);
 		MD_DETAIL_INC(detail, delta_fallbacks);
@@ -2494,7 +2496,7 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 		if (run->start_page >= nr_pages ||
 		    run->nr_pages > nr_pages - run->start_page ||
 		    count >= wanted) {
-			spin_unlock(&arena->lock);
+			spin_unlock_irqrestore(&arena->lock, irqflags);
 			rcu_read_unlock();
 			kfree(runs);
 			MD_DETAIL_INC(detail, delta_fallbacks);
@@ -2504,7 +2506,7 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 		/* Copy the retained suffix; address order is normalized below. */
 		runs[wanted - 1 - count++] = *run;
 	}
-	spin_unlock(&arena->lock);
+	spin_unlock_irqrestore(&arena->lock, irqflags);
 	rcu_read_unlock();
 	if (count != wanted) {
 		kfree(runs);
@@ -2573,13 +2575,13 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 	if (!arena) {
 		ret = -ENOENT;
 	} else {
-		spin_lock(&arena->lock);
+		spin_lock_irqsave(&arena->lock, irqflags);
 		if (arena->global_commit_seq != target_seq)
 			ret = -EAGAIN;
 		else
 			ret = md_select_final_revokes_locked(arena, mm, runs,
 							    merged, revokes, &nr_revokes);
-		spin_unlock(&arena->lock);
+		spin_unlock_irqrestore(&arena->lock, irqflags);
 	}
 	rcu_read_unlock();
 	if (ret)
@@ -2608,10 +2610,10 @@ static int md_sync_mm_from_deltas(struct mm_struct *mm, unsigned int cpu,
 	if (!arena) {
 		ret = -ENOENT;
 	} else {
-		spin_lock(&arena->lock);
+		spin_lock_irqsave(&arena->lock, irqflags);
 		if (arena->global_commit_seq != target_seq)
 			ret = -EAGAIN;
-		spin_unlock(&arena->lock);
+		spin_unlock_irqrestore(&arena->lock, irqflags);
 	}
 	rcu_read_unlock();
 out_revokes:
