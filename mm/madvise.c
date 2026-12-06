@@ -6,6 +6,7 @@
  * Copyright (C) 2002  Christoph Hellwig
  */
 
+#include <linux/memory_delegation.h>
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/syscalls.h>
@@ -1283,6 +1284,10 @@ static int madvise_vma_behavior(struct vm_area_struct *vma,
 	int error;
 	struct anon_vma_name *anon_name;
 	unsigned long new_flags = vma->vm_flags;
+
+	if (memory_delegation_retained_vma(vma) &&
+	    (behavior == MADV_HUGEPAGE || behavior == MADV_COLLAPSE))
+		return -EOPNOTSUPP;
 
 	if (unlikely(!can_modify_vma_madv(vma, behavior)))
 		return -EPERM;

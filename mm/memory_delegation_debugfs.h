@@ -11,6 +11,8 @@
 
 #ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
 struct md_switch_cycle_stats {
+	u64 retain_protect_calls, retain_protect_pages, retain_restore_calls, retain_deny_calls;
+	u64 retain_protect_ticks, retain_restore_ticks;
 	u64 ctx_switch_calls;
 	u64 ctx_switch_fast_calls;
 	u64 ctx_switch_slow_calls;
@@ -127,6 +129,8 @@ struct md_pte_sync_detail {
 
 DECLARE_PER_CPU(struct md_switch_cycle_stats, md_switch_cycle_stats);
 extern bool md_switch_cycle_stats_enabled;
+extern bool md_bench_retain_ptes;
+static inline bool md_retain_requested(void) { return READ_ONCE(md_bench_retain_ptes); }
 
 u64 md_read_cycles(void);
 void md_stats_add_max(u64 *max, u64 value);
@@ -193,6 +197,7 @@ struct md_debug_timer {
 	do { if (_detail) (_detail)->_field += (_value); } while (0)
 
 #else
+static inline bool md_retain_requested(void) { return true; }
 struct md_debug_timer { int unused; };
 struct md_switch_cycle_stats { int unused; };
 struct md_pte_sync_detail { int unused; };

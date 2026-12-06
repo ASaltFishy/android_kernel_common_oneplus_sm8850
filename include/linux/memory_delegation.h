@@ -8,8 +8,13 @@
 #include <uapi/linux/memory_delegation.h>
 
 struct task_struct;
+struct vm_fault;
 
 #ifdef CONFIG_MEMORY_DELEGATION
+bool memory_delegation_retained_vma(const struct vm_area_struct *vma);
+bool memory_delegation_is_retained_pte(const struct vm_area_struct *vma, u64 value);
+bool memory_delegation_access_allowed(const struct vm_area_struct *vma, unsigned long address);
+vm_fault_t memory_delegation_protnone_fault(struct vm_fault *vmf);
 int memory_delegation_arena_register(unsigned int cpu, unsigned int nr_pages,
 				     unsigned int owner_slots);
 void memory_delegation_arena_unregister(unsigned int cpu);
@@ -37,6 +42,10 @@ int memory_delegation_sync_mm(struct mm_struct *mm, unsigned int cpu,
 			      unsigned long arena_base);
 
 #else
+static inline bool memory_delegation_retained_vma(const struct vm_area_struct *vma) { return false; }
+static inline bool memory_delegation_is_retained_pte(const struct vm_area_struct *vma, u64 value) { return false; }
+static inline bool memory_delegation_access_allowed(const struct vm_area_struct *vma, unsigned long address) { return true; }
+static inline vm_fault_t memory_delegation_protnone_fault(struct vm_fault *vmf) { return VM_FAULT_FALLBACK; }
 static inline int memory_delegation_arena_register(unsigned int cpu,
 						   unsigned int nr_pages,
 						   unsigned int owner_slots)
