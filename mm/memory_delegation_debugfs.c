@@ -16,6 +16,7 @@
 
 DEFINE_PER_CPU(struct md_switch_cycle_stats, md_switch_cycle_stats);
 bool md_switch_cycle_stats_enabled;
+bool md_bench_retain_ptes;
 static struct dentry *md_debugfs_root;
 
 u64 md_read_cycles(void)
@@ -129,9 +130,15 @@ static int md_switch_cycle_stats_show(struct seq_file *m, void *unused)
 	seq_puts(m, "pte_detail_columns cpu dirty_chunks skipped_chunks unmap_ranges unmap_pages prefault_ranges prefault_pages delta_runs delta_revoke_runs delta_prefault_runs delta_fallbacks delta_lost_fallbacks avg_lock_wait avg_lock_hold avg_scan avg_snapshot avg_unmap avg_prefault max_lock_wait max_lock_hold max_scan max_snapshot max_unmap max_prefault\n");
 	seq_puts(m, "snapshot_detail_columns cpu avg_lock_wait avg_lock_hold avg_loop max_lock_wait max_lock_hold max_loop\n");
 
+	seq_puts(m, "retain_columns cpu protect_calls protect_pages restore_calls deny_calls protect_ticks restore_ticks\n");
 	for_each_possible_cpu(cpu) {
 		const struct md_switch_cycle_stats *s =
 			per_cpu_ptr(&md_switch_cycle_stats, cpu);
+
+		seq_printf(m, "retain_cpu%u %llu %llu %llu %llu %llu %llu\n", cpu,
+			s->retain_protect_calls, s->retain_protect_pages,
+			s->retain_restore_calls, s->retain_deny_calls,
+			s->retain_protect_ticks, s->retain_restore_ticks);
 
 		if (!s->ctx_switch_calls && !s->drain_calls &&
 		    !s->pte_sync_calls && !s->fork_calls)
@@ -586,6 +593,7 @@ static const struct file_operations md_chunk_pages_fops = {
 static int __init md_debugfs_init(void)
 {
 	md_debugfs_root = debugfs_create_dir("memory_delegation", NULL);
+	debugfs_create_bool("retain_ptes", 0600, md_debugfs_root, &md_bench_retain_ptes);
 	debugfs_create_bool("switch_cycle_stats_enabled", 0600, md_debugfs_root,
 			    &md_switch_cycle_stats_enabled);
 	debugfs_create_file("switch_cycle_stats", 0600, md_debugfs_root, NULL,

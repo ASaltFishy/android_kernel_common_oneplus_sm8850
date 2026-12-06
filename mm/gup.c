@@ -5,6 +5,7 @@
 #include <linux/spinlock.h>
 
 #include <linux/mm.h>
+#include <linux/memory_delegation.h>
 #include <linux/memfd.h>
 #include <linux/memremap.h>
 #include <linux/pagemap.h>
@@ -869,6 +870,11 @@ static struct page *follow_page_pte(struct vm_area_struct *vma,
 	pte = ptep_get(ptep);
 	if (!pte_present(pte))
 		goto no_page;
+    if (memory_delegation_is_retained_pte(vma, pte_val(pte)) &&
+        !memory_delegation_access_allowed(vma, address)) {
+        page = ERR_PTR(-EFAULT);
+        goto out;
+    }
 	if (pte_protnone(pte) && !gup_can_follow_protnone(vma, flags))
 		goto no_page;
 

@@ -9,6 +9,7 @@
  *  (C) Copyright 2002 Red Hat Inc, All Rights Reserved
  */
 
+#include <linux/memory_delegation.h>
 #include <linux/pagewalk.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
@@ -194,6 +195,10 @@ static long change_pte_range(struct mmu_gather *tlb,
 			    can_change_pte_writable(vma, addr, ptent))
 				ptent = pte_mkwrite(ptent, vma);
 
+            /* mprotect/uffd must not resurrect a retained foreign mapping.
+             * Only the ownership-checked fault path grants access again. */
+            if (memory_delegation_is_retained_pte(vma, pte_val(oldpte)))
+                ptent = pte_modify(ptent, PAGE_NONE);
 			ptep_modify_prot_commit(vma, addr, pte, oldpte, ptent);
 			if (pte_needs_flush(oldpte, ptent))
 				tlb_flush_pte_range(tlb, addr, PAGE_SIZE);
@@ -540,6 +545,13 @@ static long change_protection_range(struct mmu_gather *tlb,
 	tlb_end_vma(tlb, vma);
 
 	return pages;
+}
+
+/* Internal delegation prototype: keep PFNs/rmap/references, revoke both R/W. */
+long md_change_protection_none(struct mmu_gather *tlb,
+        struct vm_area_struct *vma, unsigned long start, unsigned long end)
+{
+    return change_protection_range(tlb, vma, start, end, PAGE_NONE, 0);
 }
 
 long change_protection(struct mmu_gather *tlb,

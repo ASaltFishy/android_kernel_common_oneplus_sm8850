@@ -9,6 +9,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/memory_delegation.h>
 #include <linux/mm_inline.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
@@ -867,6 +868,8 @@ static struct vm_area_struct *vma_to_resize(unsigned long addr,
 	vma = vma_lookup(mm, addr);
 	if (!vma)
 		return ERR_PTR(-EFAULT);
+	if (memory_delegation_retained_vma(vma))
+		return ERR_PTR(-EOPNOTSUPP);
 
 	/*
 	 * !old_len is a special case where an attempt is made to 'duplicate'

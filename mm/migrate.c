@@ -13,6 +13,7 @@
  * Christoph Lameter
  */
 
+#include <linux/memory_delegation.h>
 #include <linux/migrate.h>
 #include <linux/export.h>
 #include <linux/swap.h>
@@ -345,6 +346,9 @@ static bool remove_migration_pte(struct folio *folio,
 							pvmw.address, rmap_flags);
 			else
 				folio_add_file_rmap_pte(folio, new, vma);
+            if (memory_delegation_retained_vma(vma) &&
+                !memory_delegation_access_allowed(vma, pvmw.address))
+                pte = pte_modify(pte, PAGE_NONE);
 			set_pte_at(vma->vm_mm, pvmw.address, pvmw.pte, pte);
 		}
 		if (vma->vm_flags & VM_LOCKED)

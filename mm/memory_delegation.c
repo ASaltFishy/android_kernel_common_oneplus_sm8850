@@ -23,6 +23,9 @@
 #include <linux/task_work.h>
 #include <linux/vmalloc.h>
 #include <linux/shmem_fs.h>
+#include <linux/pagewalk.h>
+#include <asm/tlb.h>
+#include "internal.h"
 #include <linux/uaccess.h>
 
 #include "memory_delegation_debugfs.h"
@@ -168,6 +171,8 @@ static inline u32 md_current_chunk_pages(void)
 }
 
 struct md_vma_wrap {
+	bool original_shmem;
+	bool retained_ptes; /* sticky across debug-switch changes and VMA splits */
 	refcount_t refs;
 	const struct vm_operations_struct *orig_ops;
 	unsigned int cpu;
@@ -677,6 +682,66 @@ static bool md_fault_addr_allowed(const struct vm_area_struct *vma,
 	return allowed;
 }
 
+/* Retained entries remain special even after the experimental switch is off. */
+bool memory_delegation_retained_vma(const struct vm_area_struct *vma)
+{
+    struct md_vma_wrap *wrap = md_vma_wrap_get(vma);
+    return wrap && READ_ONCE(wrap->retained_ptes);
+}
+/* arm64 pte_protnone() is a constant-false stub without NUMA_BALANCING.
+ * This protocol uses the architectural PAGE_NONE encoding independently. */
+bool memory_delegation_is_retained_pte(const struct vm_area_struct *vma, u64 value)
+{
+    pte_t pte = __pte(value);
+    return memory_delegation_retained_vma(vma) &&
+           pte_present_invalid(pte) && !pte_valid(pte) &&
+           !pte_user(pte) && !pte_user_exec(pte);
+}
+bool memory_delegation_access_allowed(const struct vm_area_struct *vma,
+                                      unsigned long address)
+{
+    return md_fault_addr_allowed(vma, address);
+}
+static void md_retain_fault_stat(u64 ticks, bool denied)
+{
+#ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
+    if (READ_ONCE(md_switch_cycle_stats_enabled)) {
+        struct md_switch_cycle_stats *s = this_cpu_ptr(&md_switch_cycle_stats);
+        if (denied) s->retain_deny_calls++;
+        else { s->retain_restore_calls++; s->retain_restore_ticks += ticks; }
+    }
+#endif
+}
+vm_fault_t memory_delegation_protnone_fault(struct vm_fault *vmf)
+{
+    struct vm_area_struct *vma = vmf->vma;
+    pte_t old, entry;
+    vm_fault_t ret = 0;
+    bool restored = false;
+    MD_TIME_START(timer, "retained_pte_fault");
+    if (!memory_delegation_retained_vma(vma)) return VM_FAULT_FALLBACK;
+
+    spin_lock(vmf->ptl);
+    old = ptep_get(vmf->pte);
+    if (!pte_same(old, vmf->orig_pte)) goto unlock;
+    if (!md_fault_addr_allowed(vma, vmf->address)) {
+        ret = VM_FAULT_SIGSEGV;
+        goto unlock;
+    }
+    old = ptep_modify_prot_start(vma, vmf->address, vmf->pte);
+    entry = pte_mkyoung(pte_modify(old, vma->vm_page_prot));
+    /* Clean shared pages and UFFD-WP retain their normal first-write path. */
+    if (!pte_dirty(old) || pte_uffd_wp(old)) entry = pte_wrprotect(entry);
+    ptep_modify_prot_commit(vma, vmf->address, vmf->pte, old, entry);
+    update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
+    restored = true;
+unlock:
+    pte_unmap_unlock(vmf->pte, vmf->ptl);
+    vmf->pte = NULL;
+    if (restored || ret) md_retain_fault_stat(MD_TIME_END(timer), ret != 0);
+    return ret;
+}
+
 /* 功能：判断写 fault 地址是否由当前 mm 拥有或者为空闲页；调用时机：arena VMA page_mkwrite 回调中调用。 */
 static bool md_fault_addr_owned(const struct vm_area_struct *vma,
 				unsigned long address)
@@ -855,6 +920,7 @@ static int md_install_vma_ops(struct mm_struct *mm, unsigned int cpu,
 		return -ENOMEM;
 
 	wrap->orig_ops = vma->vm_ops;
+	wrap->original_shmem = vma_is_shmem(vma);
 	wrap->cpu = cpu;
 	wrap->arena_id = arena_id;
 	wrap->arena_base = arena_base;
@@ -874,6 +940,54 @@ static int md_install_vma_ops(struct mm_struct *mm, unsigned int cpu,
 	/* Ensure open() is run for consistency with other vm_ops users. */
 	md_arena_vma_open(vma);
 	return 0;
+}
+
+/* Keep the experiment on PTE-mapped ordinary shmem; huge leaves use zap. */
+static int md_retain_pud_check(pud_t *pud, unsigned long addr,
+        unsigned long next, struct mm_walk *walk)
+{
+    return pud_leaf(*pud) ? -EOPNOTSUPP : 0;
+}
+static int md_retain_pmd_check(pmd_t *pmd, unsigned long addr,
+        unsigned long next, struct mm_walk *walk)
+{
+    return pmd_leaf(*pmd) ? -EOPNOTSUPP : 0;
+}
+static const struct mm_walk_ops md_retain_walk_ops = {
+    .pud_entry = md_retain_pud_check,
+    .pmd_entry = md_retain_pmd_check,
+    .walk_lock = PGWALK_WRLOCK,
+};
+static bool md_try_retain_range(struct vm_area_struct *vma,
+                               unsigned long start, unsigned long end)
+{
+    struct md_vma_wrap *wrap;
+    struct mmu_gather tlb;
+    long pages;
+    MD_TIME_START(timer, "retained_pte_protect");
+    if (!md_retain_requested()) return false;
+    wrap = md_vma_wrap_get(vma);
+    if (!wrap || !wrap->original_shmem ||
+        !(vma->vm_flags & VM_SHARED) ||
+        (vma->vm_flags & (VM_HUGETLB | VM_PFNMAP | VM_MIXEDMAP))) return false;
+    if (walk_page_range(vma->vm_mm, start, end, &md_retain_walk_ops, NULL))
+        return false;
+    WRITE_ONCE(wrap->retained_ptes, true);
+    vm_flags_set(vma, VM_NOHUGEPAGE);
+    tlb_gather_mmu(&tlb, vma->vm_mm);
+    pages = md_change_protection_none(&tlb, vma, start, end);
+    tlb_finish_mmu(&tlb);
+    /* A failed protection pass falls back to complete zap of this range. */
+    if (pages < 0) return false;
+#ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
+    if (READ_ONCE(md_switch_cycle_stats_enabled)) {
+        struct md_switch_cycle_stats *stats = this_cpu_ptr(&md_switch_cycle_stats);
+        stats->retain_protect_calls++;
+        stats->retain_protect_pages += pages;
+        stats->retain_protect_ticks += MD_TIME_END(timer);
+    }
+#endif
+    return true;
 }
 
 /* 功能：在 mmap 写锁保护下撤销指定虚拟地址范围的 PTE；调用时机：同步页表时处理不可访问页段调用。 */
@@ -898,6 +1012,10 @@ static int md_unmap_range_locked(struct mm_struct *mm, unsigned long start,
 		unmap_end = min(end, vma->vm_end);
 		/* mmap_write_lock alone does not exclude per-VMA read faults. */
 		vma_start_write(vma);
+		if (md_try_retain_range(vma, cursor, unmap_end)) {
+			cursor = unmap_end;
+			continue;
+		}
 		zap_page_range_single(vma, cursor, unmap_end - cursor, NULL);
 		cursor = unmap_end;
 	}
