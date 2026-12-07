@@ -47,7 +47,7 @@
 - 摘要与正确性兜底：chunk_owner 仅记录可证明一致的 slot/generation，否则标记 mixed；chunk_gen 保留页组变化版本。快路径最多产生 256 个撤销区间、检查 4096 个 mixed 页，遇到预算超限、历史丢失、版本并发变化或临时资源不足时回退页级真值扫描。兼容路径所需 PREFAULT_FREE 按当前状态处理，仅同步成功后推进完成版本。
 - 重跑前检查：同一 mm 与 Arena 的 callback 由 sync_state 去重。每次拿 mmap 写锁前，在 RCU 保护下检查同一 Arena ID 的提交版本与完成版本；已完成时仅执行状态收尾。RERUN 只表示重检，不证明有新版本。成功后 release 发布 last_seen_gen，检查使用 acquire；失败不推进，不以 trylock 失败代替必要撤权。不同 Arena 的 callback 当前仍分别同步。
 - 缺页准入：Arena VMA 安装专用 vm_ops，使用 RCU 与 ownership_seq 一致读取归属，不获取 Arena spinlock 或 Mutex。slot、mm 和代际匹配时允许补页；MD_INVALID_SLOT 空闲页按当前协议放行；外来归属或隔离状态返回 VM_FAULT_SIGSEGV。合法请求保留 shmem 的供页、记账与重试语义，不修改通用匿名页缺页机制。
-- 单页建图：经审查的原生 shmem VMA 可保留 per-VMA 锁路径，其他映射回退 mmap-lock。读侧仅查找并 trylock 已驻留 folio，校验状态后在 PTE 锁下安装当前已检查的一页，不转发可能映射未检查邻页的 filemap_map_pages。缺页、锁竞争及特殊映射回退受检查的原 fault。
+- 批量建图：Arena 保留 shmem 身份，按连续访问与尾页采样选择小于 PMD 的大 folio，使用 PTE 维持逐页权限。一次 RCU 与 ownership_seq 快照核对连续允许访问范围，再批量安装或恢复 PTE；缺页批次限制在当前 VMA、页表页和 folio 内，权限恢复可覆盖多个 folio。普通页与边缘范围保留单页回落。
 - 锁与生命周期：上下文存放于外部 arena_mm_ctx 表，不改 mm_struct/task_struct 布局。active-mm 查询使用 RCU，创建、查找加引用和删除仍受 ctx 表锁保护；ctx 表锁统一保存恢复 IRQ 状态，遵循 rq 锁、arena 锁、ctx 表锁顺序。dirty bitmap 注册时预分配，调度消费不动态分配大块临时状态。
 
 3.4 运行期物理缓存回收
@@ -84,10 +84,19 @@
 
 保留映射关联的权限撤销（默认启用）
 - 普通 shmem、PTE 级映射默认保留 PFN、反向映射、引用及 RSS，以 PAGE_NONE 撤销读写权限，并完成原生 TLB 失效。巨大页叶子与特殊映射回退 zap。启用 debugfs 时可通过 retain_ptes 手动关闭优化，供对照测试使用；未启用 debugfs 时同样默认采用权限撤销路径。
-- retained 标记随 VMA 包装生命周期保留，切换开关不会让旧保护条目失去检查。权限异常在 NUMA 恢复之前分流，只核对并恢复当前一页；干净页和UFFD-WP的首次写入仍走原生写异常处理。
+- retained 标记随 VMA 包装生命周期保留，切换开关不会让旧保护条目失去检查。权限异常在 NUMA 恢复之前分流，核对连续允许访问范围并批量恢复权限；干净页和UFFD-WP的首次写入仍走原生写异常处理。
 - mprotect/uffd 的通用权限更新保留已有 retained PROT_NONE，GUP（含FOLL_FORCE）检查归属，迁移恢复对外来归属保留 PAGE_NONE。
-- retained VMA 关闭后续THP提升，mremap 地址迁移及显式大页提升返回不支持，避免改变归属地址边界；当前支持普通 PTE 级共享页映射。
+- Arena 拒绝 mremap 地址迁移及显式大页提升；内部按受控策略分配小于 PMD 的 folio，始终保留 PTE 级权限，不建立跨归属的 PMD 映射。
 - munmap、回收和MADV_REMOVE仍走Linux原生拆映射与引用释放。只有交接时的暂时撤权保留引用；需记录RSS语义变化，并对实际物理回收、重复交接、非法读写及内核代读做检查。
 - 不修改队列提交、归属真值、Free页准入或返回用户态前完成撤权的边界。
 
 - ARM64 PAGE_NONE 条目由独立的保留映射判定函数识别，不依赖 CONFIG_NUMA_BALANCING 的 pte_protnone() 接口；异常分流、GUP与权限变更使用同一判定。
+
+多页批处理与自适应大 folio
+
+- 区分物理承载和访问权限粒度：Arena 可按受限 order 分配小于 PMD 的 shmem folio，仍使用 PTE 映射与逐页归属真值。禁止绕过归属检查建立 PMD 映射，不改变 Free 页准入与调度交接顺序。
+- vm_ops 包装后由 Arena 专用接口保留 shmem 身份。仅 Arena VMA 可启用受控 folio order，要求完整物理 folio 对应当前进程已分配的页面，不向空闲范围扩张；不修改系统 THP 策略；尊重 MADV_NOHUGEPAGE、进程禁用 THP 与 userfaultfd 语义。
+- 批量缺页安装和保留映射权限恢复，使用一次 RCU 与 ownership_seq 快照检查连续页面；限制在当前 VMA、Arena、PTE 表及连续允许访问的范围。实际安装批次还受同一 folio 和空 PTE 范围约束；权限恢复保持脏位与 UFFD-WP 状态一致，仅合并同 folio、相同脏位等属性的连续 PTE，通过 set_ptes 一次重建可用的 contiguous 提示。
+- 撤权在原有 notifier 与 mmu_gather 范围内，对同 folio 的连续 PTE 批量提取状态、修改权限，并登记一次范围 TLB 失效；已经保护的条目跳过。可执行映射继续原生逐页处理。
+- 物理分配先观察连续缺页，再尝试受控大 folio；访问地址不连续时继续使用普通页。初次建图为每个大 folio 留出尾页访问采样；实际访问到尾页后才延续大 folio 分配，避免刚连续访问后转为每 folio 只碰一页时持续扩大驻留。权限恢复仍覆盖整批已存在映射，不增加采样缺页。访问历史只作为分配大小提示，独立的整块归属检查决定候选范围。256 KiB 候选同时保留64 KiB边缘回落。
+- 默认每批最多 64 页，最大 folio 为 64 KiB，访问模式判断默认启用。未启用 debugfs 的构建采用相同默认策略；batch_pages、folio_order、folio_adaptive 用于调试对照，batch_stats_enabled 用于观察实际处理批次。

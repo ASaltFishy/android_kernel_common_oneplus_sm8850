@@ -5143,7 +5143,8 @@ fallback:
 	}
 
 	if (pmd_none(*vmf->pmd)) {
-		if (PageTransCompound(page)) {
+		if (PageTransCompound(page) &&
+		    !memory_delegation_shmem_arena(vma)) {
 			ret = do_set_pmd(vmf, page);
 			if (ret != VM_FAULT_FALLBACK)
 				return ret;
@@ -5163,8 +5164,14 @@ fallback:
 	 * approach also applies to non-anonymous-shmem faults to avoid
 	 * inflating the RSS of the process.
 	 */
-	if (!vma_is_anon_shmem(vma) || unlikely(userfaultfd_armed(vma)) ||
-	    unlikely(needs_fallback)) {
+	if (memory_delegation_shmem_arena(vma) && !needs_fallback &&
+	    !userfaultfd_armed(vma)) {
+		nr_pages = memory_delegation_map_fault_pages(vmf, folio,
+			folio_nr_pages(folio) - folio_page_idx(folio, page));
+		if (!nr_pages)
+			return VM_FAULT_SIGSEGV;
+	} else if (!vma_is_anon_shmem(vma) || unlikely(userfaultfd_armed(vma)) ||
+		   unlikely(needs_fallback)) {
 		nr_pages = 1;
 	} else if (nr_pages > 1) {
 		pgoff_t idx = folio_page_idx(folio, page);
@@ -5207,6 +5214,8 @@ fallback:
 
 	folio_ref_add(folio, nr_pages - 1);
 	set_pte_range(vmf, folio, page, nr_pages, addr);
+	if (memory_delegation_shmem_arena(vma))
+		memory_delegation_batch_stat(2, nr_pages, folio_order(folio));
 	type = is_cow ? MM_ANONPAGES : mm_counter_file(folio);
 	add_mm_counter(vma->vm_mm, type, nr_pages);
 	ret = 0;

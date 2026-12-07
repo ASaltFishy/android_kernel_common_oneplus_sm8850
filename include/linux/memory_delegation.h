@@ -11,6 +11,16 @@ struct task_struct;
 struct vm_fault;
 
 #ifdef CONFIG_MEMORY_DELEGATION
+bool memory_delegation_shmem_arena(const struct vm_area_struct *vma);
+unsigned int memory_delegation_batch_size(void);
+unsigned int memory_delegation_folio_order(void);
+unsigned int memory_delegation_fault_pages(struct vm_area_struct *vma,
+		unsigned long address, unsigned int max_pages);
+unsigned long memory_delegation_folio_orders(struct vm_area_struct *vma, unsigned long address);
+unsigned int memory_delegation_map_fault_pages(struct vm_fault *vmf, struct folio *folio, unsigned int max_pages);
+void memory_delegation_observe_folio(struct vm_fault *vmf, struct folio *folio);
+void memory_delegation_batch_stat(unsigned int kind, unsigned int pages,
+		unsigned int order);
 bool memory_delegation_retained_vma(const struct vm_area_struct *vma);
 bool memory_delegation_is_retained_pte(const struct vm_area_struct *vma, u64 value);
 bool memory_delegation_access_allowed(const struct vm_area_struct *vma, unsigned long address);
@@ -42,6 +52,14 @@ int memory_delegation_sync_mm(struct mm_struct *mm, unsigned int cpu,
 			      unsigned long arena_base);
 
 #else
+static inline bool memory_delegation_shmem_arena(const struct vm_area_struct *vma) { return false; }
+static inline unsigned int memory_delegation_batch_size(void) { return 1; }
+static inline unsigned int memory_delegation_folio_order(void) { return 0; }
+static inline unsigned int memory_delegation_fault_pages(struct vm_area_struct *vma, unsigned long address, unsigned int max_pages) { return 1; }
+static inline unsigned long memory_delegation_folio_orders(struct vm_area_struct *vma, unsigned long address) { return 0; }
+static inline unsigned int memory_delegation_map_fault_pages(struct vm_fault *vmf, struct folio *folio, unsigned int max_pages) { return 1; }
+static inline void memory_delegation_observe_folio(struct vm_fault *vmf, struct folio *folio) { }
+static inline void memory_delegation_batch_stat(unsigned int kind, unsigned int pages, unsigned int order) { }
 static inline bool memory_delegation_retained_vma(const struct vm_area_struct *vma) { return false; }
 static inline bool memory_delegation_is_retained_pte(const struct vm_area_struct *vma, u64 value) { return false; }
 static inline bool memory_delegation_access_allowed(const struct vm_area_struct *vma, unsigned long address) { return true; }

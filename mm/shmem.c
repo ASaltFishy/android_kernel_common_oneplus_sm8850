@@ -37,6 +37,7 @@
 #include <linux/swap.h>
 #include <linux/uio.h>
 #include <linux/hugetlb.h>
+#include <linux/memory_delegation.h>
 #include <linux/fs_parser.h>
 #include <linux/swapfile.h>
 #include <linux/iversion.h>
@@ -1678,6 +1679,12 @@ unsigned long shmem_allowable_huge_orders(struct inode *inode,
 	loff_t i_size;
 	int order;
 
+	/* Arena vm_ops preserve shmem backing, but allow only sub-PMD folios. */
+	if (vma && memory_delegation_shmem_arena(vma))
+		return (thp_disabled_by_hw() || shmem_huge == SHMEM_HUGE_DENY) ? 0 :
+		memory_delegation_folio_orders(vma,
+			vma->vm_start + ((index - vma->vm_pgoff) << PAGE_SHIFT));
+
 	if (thp_disabled_by_hw() || (vma && vma_thp_disabled(vma, vm_flags)))
 		return 0;
 
@@ -2331,6 +2338,10 @@ repeat:
 	/* Find hugepage orders that are allowed for anonymous shmem and tmpfs. */
 	orders = shmem_allowable_huge_orders(inode, vma, index, write_end, false);
 	trace_android_rvh_shmem_allowable_huge_orders(inode, index, vma, &orders);
+	if (vma && memory_delegation_shmem_arena(vma))
+		orders &= shmem_huge == SHMEM_HUGE_DENY ? 0 :
+			memory_delegation_folio_orders(vma,
+			vma->vm_start + ((index - vma->vm_pgoff) << PAGE_SHIFT));
 	/*
 	 * With the above hook `order` is not always 0 anymore and the following
 	 * if block does not get compiled out. With CONFIG_TRANSPARENT_HUGEPAGE=n
@@ -2564,6 +2575,10 @@ vm_fault_t shmem_fault(struct vm_fault *vmf)
 		return vmf_error(err);
 	if (folio) {
 		vmf->page = folio_file_page(folio, vmf->pgoff);
+		if (memory_delegation_shmem_arena(vmf->vma)) {
+			memory_delegation_observe_folio(vmf, folio);
+			memory_delegation_batch_stat(3, folio_nr_pages(folio), folio_order(folio));
+		}
 		ret |= VM_FAULT_LOCKED;
 	}
 	return ret;

@@ -868,7 +868,7 @@ static struct vm_area_struct *vma_to_resize(unsigned long addr,
 	vma = vma_lookup(mm, addr);
 	if (!vma)
 		return ERR_PTR(-EFAULT);
-	if (memory_delegation_retained_vma(vma))
+	if (memory_delegation_shmem_arena(vma))
 		return ERR_PTR(-EOPNOTSUPP);
 
 	/*

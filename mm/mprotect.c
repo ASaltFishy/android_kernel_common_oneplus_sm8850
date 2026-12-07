@@ -97,6 +97,11 @@ static long change_pte_range(struct mmu_gather *tlb,
 	bool prot_numa = cp_flags & MM_CP_PROT_NUMA;
 	bool uffd_wp = cp_flags & MM_CP_UFFD_WP;
 	bool uffd_wp_resolve = cp_flags & MM_CP_UFFD_WP_RESOLVE;
+	unsigned int md_batch_limit = 1;
+
+	if (!cp_flags && pgprot_val(newprot) == pgprot_val(PAGE_NONE) &&
+	    memory_delegation_folio_order() && memory_delegation_shmem_arena(vma))
+		md_batch_limit = memory_delegation_batch_size();
 
 	tlb_change_page_size(tlb, PAGE_SIZE);
 	pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
@@ -114,6 +119,36 @@ static long change_pte_range(struct mmu_gather *tlb,
 		oldpte = ptep_get(pte);
 		if (pte_present(oldpte)) {
 			pte_t ptent;
+
+			/* Existing notifier and mmu_gather scope encloses this batch. */
+			if (md_batch_limit > 1 && !pte_user_exec(oldpte)) {
+				struct folio *folio = vm_normal_folio(vma, addr, oldpte);
+				unsigned int nr = 1, i;
+
+				if (!pte_valid(oldpte) &&
+				    memory_delegation_is_retained_pte(vma, pte_val(oldpte)))
+					continue;
+				if (folio && folio_test_large(folio))
+					nr = folio_pte_batch(folio, addr, pte, oldpte,
+						min_t(unsigned long, md_batch_limit,
+						      (end - addr) >> PAGE_SHIFT),
+						FPB_IGNORE_DIRTY, NULL, NULL, NULL);
+				if (nr > 1) {
+					oldpte = get_and_clear_full_ptes(vma->vm_mm, addr, pte, nr, 0);
+					ptent = pte_modify(oldpte, newprot);
+					/* Do not form contiguous hints on invalid PAGE_NONE entries. */
+					for (i = 0; i < nr; i++)
+						set_pte_at(vma->vm_mm, addr + i * PAGE_SIZE,
+							pte + i, pte_advance_pfn(ptent, i));
+					tlb_flush_pte_range(tlb, addr, nr * PAGE_SIZE);
+					memory_delegation_batch_stat(0, nr, folio_order(folio));
+					pages += nr;
+					pte += nr - 1;
+					addr += (nr - 1) * PAGE_SIZE;
+					continue;
+				}
+				memory_delegation_batch_stat(0, 1, folio ? folio_order(folio) : 0);
+			}
 
 			/*
 			 * Avoid trapping faults against the zero or KSM

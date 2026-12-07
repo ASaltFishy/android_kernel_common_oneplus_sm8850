@@ -1285,7 +1285,7 @@ static int madvise_vma_behavior(struct vm_area_struct *vma,
 	struct anon_vma_name *anon_name;
 	unsigned long new_flags = vma->vm_flags;
 
-	if (memory_delegation_retained_vma(vma) &&
+	if (memory_delegation_shmem_arena(vma) &&
 	    (behavior == MADV_HUGEPAGE || behavior == MADV_COLLAPSE))
 		return -EOPNOTSUPP;
 

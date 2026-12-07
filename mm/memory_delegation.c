@@ -24,6 +24,7 @@
 #include <linux/vmalloc.h>
 #include <linux/shmem_fs.h>
 #include <linux/pagewalk.h>
+#include <linux/userfaultfd_k.h>
 #include <asm/tlb.h>
 #include "internal.h"
 #include <linux/uaccess.h>
@@ -171,6 +172,11 @@ static inline u32 md_current_chunk_pages(void)
 }
 
 struct md_vma_wrap {
+	spinlock_t fault_hint_lock;
+	struct mm_struct *fault_hint_mm;
+	unsigned long fault_hint_start, fault_hint_end;
+	unsigned int fault_hint_streak;
+	bool fault_hint_tail_seen;
 	bool original_shmem;
 	bool retained_ptes; /* sticky across debug-switch changes and VMA splits */
 	refcount_t refs;
@@ -682,6 +688,228 @@ static bool md_fault_addr_allowed(const struct vm_area_struct *vma,
 	return allowed;
 }
 
+/* Batch only within the current VMA, PTE table and ownership-tracked arena. */
+bool memory_delegation_shmem_arena(const struct vm_area_struct *vma)
+{
+	struct md_vma_wrap *wrap = md_vma_wrap_get(vma);
+
+	return wrap && wrap->original_shmem && (vma->vm_flags & VM_SHARED) &&
+		!(vma->vm_flags & (VM_HUGETLB | VM_PFNMAP | VM_MIXEDMAP));
+}
+
+unsigned int memory_delegation_batch_size(void)
+{
+#ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
+	return clamp_t(unsigned int, READ_ONCE(md_bench_batch_pages), 1, 64);
+#else
+	return 64;
+#endif
+}
+
+unsigned int memory_delegation_folio_order(void)
+{
+	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
+		return 0;
+#ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
+	return min_t(unsigned int, READ_ONCE(md_bench_folio_order), 6);
+#else
+	return 4;
+#endif
+}
+
+static bool md_folio_adaptive_enabled(void)
+{
+#ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
+	return READ_ONCE(md_bench_folio_adaptive);
+#else
+	return true;
+#endif
+}
+
+/* This access-pattern hint selects allocation size; ownership remains separate. */
+static bool md_folio_stream_ready(struct vm_area_struct *vma, unsigned long address)
+{
+	struct md_vma_wrap *wrap = md_vma_wrap_get(vma);
+	bool ready;
+
+	if (!md_folio_adaptive_enabled())
+		return true;
+	spin_lock(&wrap->fault_hint_lock);
+	ready = wrap->fault_hint_mm == vma->vm_mm &&
+		wrap->fault_hint_end == address && wrap->fault_hint_streak >= 2 &&
+		wrap->fault_hint_tail_seen;
+	spin_unlock(&wrap->fault_hint_lock);
+	return ready;
+}
+
+void memory_delegation_observe_folio(struct vm_fault *vmf, struct folio *folio)
+{
+	struct md_vma_wrap *wrap = md_vma_wrap_get(vmf->vma);
+	unsigned long start, end;
+
+	if (!wrap || !wrap->original_shmem || !memory_delegation_folio_order() ||
+	    !md_folio_adaptive_enabled() || vmf->pgoff < folio->index ||
+	    vmf->pgoff >= folio_next_index(folio))
+		return;
+	start = vmf->address - ((vmf->pgoff - folio->index) << PAGE_SHIFT);
+	end = start + folio_size(folio);
+	spin_lock(&wrap->fault_hint_lock);
+	if (wrap->fault_hint_mm == vmf->vma->vm_mm &&
+	    wrap->fault_hint_start == start && wrap->fault_hint_end == end) {
+		/* Repeated PTE faults within one cached folio keep the same hint. */
+	} else if (wrap->fault_hint_mm == vmf->vma->vm_mm &&
+		   vmf->address == wrap->fault_hint_end) {
+		wrap->fault_hint_streak = min_t(unsigned int, wrap->fault_hint_streak + 1, 8);
+		wrap->fault_hint_tail_seen = false;
+	} else {
+		wrap->fault_hint_streak = 1;
+		wrap->fault_hint_tail_seen = false;
+	}
+	if (vmf->address == end - PAGE_SIZE)
+		wrap->fault_hint_tail_seen = true;
+	/* mm is only compared as an opaque hint identity, never dereferenced. */
+	wrap->fault_hint_mm = vmf->vma->vm_mm;
+	wrap->fault_hint_start = start;
+	wrap->fault_hint_end = end;
+	spin_unlock(&wrap->fault_hint_lock);
+}
+
+static unsigned long md_owned_folio_order(struct vm_area_struct *vma,
+		unsigned long address, unsigned int order)
+{
+	struct md_vma_wrap *wrap = md_vma_wrap_get(vma);
+	struct md_arena_meta *arena;
+	unsigned int seq, i, nr = 1U << order;
+	unsigned long start = round_down(address, PAGE_SIZE << order), result = 0;
+	u32 first;
+
+	if (start < vma->vm_start || start < wrap->arena_base ||
+	    start + (PAGE_SIZE << order) > vma->vm_end)
+		return 0;
+	first = (start - wrap->arena_base) >> PAGE_SHIFT;
+	rcu_read_lock();
+	arena = md_get_arena_rcu(wrap->cpu);
+	if (!arena || arena->id != wrap->arena_id || first >= arena->nr_pages ||
+	    nr > arena->nr_pages - first)
+		goto out;
+	do {
+		seq = read_seqcount_begin(&arena->ownership_seq);
+		for (i = 0; i < nr; i++) {
+			u32 idx = first + i;
+			u8 slot = READ_ONCE(arena->page_slot[idx]);
+			struct md_owner_entry *owner;
+
+			if (slot >= arena->owner_slots)
+				break;
+			owner = &arena->owner_table[slot];
+			if (!READ_ONCE(owner->valid) || READ_ONCE(owner->mm) != vma->vm_mm ||
+			    READ_ONCE(owner->gen) != READ_ONCE(arena->page_owner_gen[idx]))
+				break;
+		}
+		result = i == nr ? BIT(order) : 0;
+	} while (read_seqcount_retry(&arena->ownership_seq, seq));
+out:
+	rcu_read_unlock();
+	return result;
+}
+
+unsigned long memory_delegation_folio_orders(struct vm_area_struct *vma, unsigned long address)
+{
+	unsigned int order = memory_delegation_folio_order();
+	unsigned long orders;
+
+	if (!order || !memory_delegation_shmem_arena(vma) ||
+	    (vma->vm_flags & VM_NOHUGEPAGE) ||
+	    test_bit(MMF_DISABLE_THP, &vma->vm_mm->flags) || userfaultfd_armed(vma) ||
+	    !md_folio_stream_ready(vma, address))
+		return 0;
+	orders = md_owned_folio_order(vma, address, order);
+	/* Keep 64 KiB folios available at edges or when larger folios conflict. */
+	if (order > 4)
+		orders |= md_owned_folio_order(vma, address, 4);
+	return orders;
+}
+
+unsigned int memory_delegation_fault_pages(struct vm_area_struct *vma,
+		unsigned long address, unsigned int max_pages)
+{
+	struct md_vma_wrap *wrap = md_vma_wrap_get(vma);
+	struct md_arena_meta *arena;
+	unsigned int seq, nr = 0, i, limit;
+	u32 first;
+
+	if (!wrap || !wrap->original_shmem || userfaultfd_armed(vma) ||
+	    address < wrap->arena_base)
+		return 1;
+	limit = min(max_pages, memory_delegation_batch_size());
+	limit = min_t(unsigned int, limit, (vma->vm_end - address) >> PAGE_SHIFT);
+	limit = min_t(unsigned int, limit, PTRS_PER_PTE - pte_index(address));
+	first = (address - wrap->arena_base) >> PAGE_SHIFT;
+	rcu_read_lock();
+	arena = md_get_arena_rcu(wrap->cpu);
+	if (!arena || arena->id != wrap->arena_id || first >= arena->nr_pages)
+		goto out;
+	limit = min_t(unsigned int, limit, arena->nr_pages - first);
+	do {
+		seq = read_seqcount_begin(&arena->ownership_seq);
+		for (i = 0; i < limit; i++) {
+			u32 idx = first + i;
+			u8 slot = READ_ONCE(arena->page_slot[idx]);
+			struct md_owner_entry *owner;
+
+			if (slot == MD_INVALID_SLOT)
+				continue;
+			if (slot >= arena->owner_slots)
+				break;
+			owner = &arena->owner_table[slot];
+			if (!READ_ONCE(owner->valid) ||
+			    READ_ONCE(owner->mm) != vma->vm_mm ||
+			    READ_ONCE(owner->gen) != READ_ONCE(arena->page_owner_gen[idx]))
+				break;
+		}
+		nr = i;
+	} while (read_seqcount_retry(&arena->ownership_seq, seq));
+out:
+	rcu_read_unlock();
+	return nr;
+}
+
+/* Leave a tail-page sample on new mappings; permission restoration stays batched. */
+unsigned int memory_delegation_map_fault_pages(struct vm_fault *vmf,
+		struct folio *folio, unsigned int max_pages)
+{
+	unsigned int nr = memory_delegation_fault_pages(vmf->vma, vmf->address, max_pages);
+	unsigned long end = vmf->address +
+		((folio_next_index(folio) - vmf->pgoff) << PAGE_SHIFT);
+
+	if (nr > 1 && folio_test_large(folio) && memory_delegation_folio_order() &&
+	    md_folio_adaptive_enabled() && vmf->address + nr * PAGE_SIZE == end)
+		nr--;
+	return nr;
+}
+
+/* kind: 0 revoke, 1 permission restore, 2 PTE installation, 3 backing observed. */
+void memory_delegation_batch_stat(unsigned int kind, unsigned int pages,
+		unsigned int order)
+{
+#ifdef CONFIG_MEMORY_DELEGATION_DEBUGFS
+	struct md_switch_cycle_stats *s;
+
+	if (!READ_ONCE(md_batch_stats_enabled) && !READ_ONCE(md_switch_cycle_stats_enabled))
+		return;
+	s = get_cpu_ptr(&md_switch_cycle_stats);
+	switch (kind) {
+	case 0: s->batch_revoke_calls++; s->batch_revoke_pages += pages; break;
+	case 1: s->batch_restore_calls++; s->batch_restore_pages += pages; break;
+	case 2: s->batch_map_calls++; s->batch_map_pages += pages; break;
+	case 3: s->batch_backing_calls++; s->batch_backing_pages += pages; break;
+	case 4: s->batch_restore_commits++; s->batch_restore_commit_pages += pages; break;
+	}
+	s->batch_max_order = max_t(u64, s->batch_max_order, order);
+	put_cpu_ptr(s);
+#endif
+}
+
 /* Retained entries remain special even after the experimental switch is off. */
 bool memory_delegation_retained_vma(const struct vm_area_struct *vma)
 {
@@ -714,32 +942,70 @@ static void md_retain_fault_stat(u64 ticks, bool denied)
 }
 vm_fault_t memory_delegation_protnone_fault(struct vm_fault *vmf)
 {
-    struct vm_area_struct *vma = vmf->vma;
-    pte_t old, entry;
-    vm_fault_t ret = 0;
-    bool restored = false;
-    MD_TIME_START(timer, "retained_pte_fault");
-    if (!memory_delegation_retained_vma(vma)) return VM_FAULT_FALLBACK;
+	struct vm_area_struct *vma = vmf->vma;
+	pte_t old, entry;
+	vm_fault_t ret = 0;
+	unsigned int limit, nr = 0, i;
+	MD_TIME_START(timer, "retained_pte_fault");
 
-    spin_lock(vmf->ptl);
-    old = ptep_get(vmf->pte);
-    if (!pte_same(old, vmf->orig_pte)) goto unlock;
-    if (!md_fault_addr_allowed(vma, vmf->address)) {
-        ret = VM_FAULT_SIGSEGV;
-        goto unlock;
-    }
-    old = ptep_modify_prot_start(vma, vmf->address, vmf->pte);
-    entry = pte_mkyoung(pte_modify(old, vma->vm_page_prot));
-    /* Clean shared pages and UFFD-WP retain their normal first-write path. */
-    if (!pte_dirty(old) || pte_uffd_wp(old)) entry = pte_wrprotect(entry);
-    ptep_modify_prot_commit(vma, vmf->address, vmf->pte, old, entry);
-    update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
-    restored = true;
+	if (!memory_delegation_retained_vma(vma))
+		return VM_FAULT_FALLBACK;
+	spin_lock(vmf->ptl);
+	old = ptep_get(vmf->pte);
+	if (!pte_same(old, vmf->orig_pte))
+		goto unlock;
+	if (!md_fault_addr_allowed(vma, vmf->address)) {
+		ret = VM_FAULT_SIGSEGV;
+		goto unlock;
+	}
+	limit = memory_delegation_batch_size();
+	if (limit > 1)
+		limit = memory_delegation_fault_pages(vma, vmf->address, limit);
+	for (i = 0; i < limit; i++) {
+		unsigned long addr = vmf->address + i * PAGE_SIZE;
+		pte_t *ptep = vmf->pte + i;
+
+		old = ptep_get(ptep);
+		if (!memory_delegation_is_retained_pte(vma, pte_val(old)))
+			break;
+		if (limit - i > 1) {
+			struct folio *folio = vm_normal_folio(vma, addr, old);
+			unsigned int group = 1;
+
+			if (folio && folio_test_large(folio))
+				group = folio_pte_batch(folio, addr, ptep, old,
+					limit - i, 0, NULL, NULL, NULL);
+			if (group > 1) {
+				/* All entries were invalid: install a contiguous PTE range once. */
+				old = get_and_clear_full_ptes(vma->vm_mm, addr, ptep, group, 0);
+				entry = pte_mkyoung(pte_modify(old, vma->vm_page_prot));
+				if (!pte_dirty(old) || pte_uffd_wp(old))
+					entry = pte_wrprotect(entry);
+				set_ptes(vma->vm_mm, addr, ptep, entry, group);
+				memory_delegation_batch_stat(4, group, folio_order(folio));
+				nr += group;
+				i += group - 1;
+				continue;
+			}
+		}
+		old = ptep_modify_prot_start(vma, addr, ptep);
+		entry = pte_mkyoung(pte_modify(old, vma->vm_page_prot));
+		if (!pte_dirty(old) || pte_uffd_wp(old))
+			entry = pte_wrprotect(entry);
+		ptep_modify_prot_commit(vma, addr, ptep, old, entry);
+		memory_delegation_batch_stat(4, 1, 0);
+		nr++;
+	}
+	if (nr) {
+		update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, nr);
+		memory_delegation_batch_stat(1, nr, 0);
+	}
 unlock:
-    pte_unmap_unlock(vmf->pte, vmf->ptl);
-    vmf->pte = NULL;
-    if (restored || ret) md_retain_fault_stat(MD_TIME_END(timer), ret != 0);
-    return ret;
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+	vmf->pte = NULL;
+	if (nr || ret)
+		md_retain_fault_stat(MD_TIME_END(timer), ret != 0);
+	return ret;
 }
 
 /* 功能：判断写 fault 地址是否由当前 mm 拥有或者为空闲页；调用时机：arena VMA page_mkwrite 回调中调用。 */
@@ -816,6 +1082,7 @@ static vm_fault_t md_arena_vma_map_pages(struct vm_fault *vmf,
 	struct address_space *mapping = vma->vm_file->f_mapping;
 	struct folio *folio;
 	struct page *page;
+	unsigned int nr, i;
 	pte_t *saved_pte = vmf->pte;
 	vm_fault_t ret = 0;
 
@@ -846,9 +1113,20 @@ static vm_fault_t md_arena_vma_map_pages(struct vm_fault *vmf,
 		goto restore;
 	/* Leave markers and concurrent mappings to the normal fault path. */
 	if (pte_none(ptep_get(vmf->pte))) {
-		set_pte_range(vmf, folio, page, 1, vmf->address);
-		folio_ref_inc(folio);
-		add_mm_counter(vma->vm_mm, mm_counter_file(folio), 1);
+		nr = min_t(unsigned int, folio_nr_pages(folio) - folio_page_idx(folio, page),
+				   end - vmf->pgoff + 1);
+		nr = memory_delegation_map_fault_pages(vmf, folio, nr);
+		for (i = 0; i < nr; i++)
+			if (!pte_none(ptep_get(vmf->pte + i)) || PageHWPoison(page + i))
+				break;
+		nr = i;
+		if (nr) {
+			set_pte_range(vmf, folio, page, nr, vmf->address);
+			folio_ref_add(folio, nr);
+			add_mm_counter(vma->vm_mm, mm_counter_file(folio), nr);
+			memory_delegation_batch_stat(2, nr, folio_order(folio));
+			memory_delegation_observe_folio(vmf, folio);
+		}
 		ret = VM_FAULT_NOPAGE;
 	}
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
@@ -921,6 +1199,7 @@ static int md_install_vma_ops(struct mm_struct *mm, unsigned int cpu,
 
 	wrap->orig_ops = vma->vm_ops;
 	wrap->original_shmem = vma_is_shmem(vma);
+	spin_lock_init(&wrap->fault_hint_lock);
 	wrap->cpu = cpu;
 	wrap->arena_id = arena_id;
 	wrap->arena_base = arena_base;
@@ -973,7 +1252,8 @@ static bool md_try_retain_range(struct vm_area_struct *vma,
     if (walk_page_range(vma->vm_mm, start, end, &md_retain_walk_ops, NULL))
         return false;
     WRITE_ONCE(wrap->retained_ptes, true);
-    vm_flags_set(vma, VM_NOHUGEPAGE);
+    if (!memory_delegation_folio_order())
+        vm_flags_set(vma, VM_NOHUGEPAGE);
     tlb_gather_mmu(&tlb, vma->vm_mm);
     pages = md_change_protection_none(&tlb, vma, start, end);
     tlb_finish_mmu(&tlb);
