@@ -139,6 +139,8 @@ extern unsigned int md_bench_batch_pages;
 extern unsigned int md_bench_folio_order;
 extern bool md_batch_stats_enabled;
 extern bool md_bench_folio_adaptive;
+extern bool md_bench_bulk_revoke;
+static inline bool md_bulk_revoke_requested(void) { return READ_ONCE(md_bench_bulk_revoke); }
 static inline bool md_retain_requested(void) { return READ_ONCE(md_bench_retain_ptes); }
 
 u64 md_read_cycles(void);
@@ -207,6 +209,7 @@ struct md_debug_timer {
 
 #else
 static inline bool md_retain_requested(void) { return true; }
+static inline bool md_bulk_revoke_requested(void) { return true; }
 struct md_debug_timer { int unused; };
 struct md_switch_cycle_stats { int unused; };
 struct md_pte_sync_detail { int unused; };

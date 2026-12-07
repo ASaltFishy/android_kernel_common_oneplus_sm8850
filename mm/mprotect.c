@@ -42,6 +42,7 @@
 #include <asm/tlb.h>
 
 #include "internal.h"
+#include "memory_delegation_debugfs.h"
 
 bool can_change_pte_writable(struct vm_area_struct *vma, unsigned long addr,
 			     pte_t pte)
@@ -136,10 +137,12 @@ static long change_pte_range(struct mmu_gather *tlb,
 				if (nr > 1) {
 					oldpte = get_and_clear_full_ptes(vma->vm_mm, addr, pte, nr, 0);
 					ptent = pte_modify(oldpte, newprot);
-					/* Do not form contiguous hints on invalid PAGE_NONE entries. */
-					for (i = 0; i < nr; i++)
-						set_pte_at(vma->vm_mm, addr + i * PAGE_SIZE,
-							pte + i, pte_advance_pfn(ptent, i));
+					if (md_bulk_revoke_requested())
+						set_ptes(vma->vm_mm, addr, pte, ptent, nr);
+					else
+						for (i = 0; i < nr; i++)
+							set_pte_at(vma->vm_mm, addr + i * PAGE_SIZE,
+								pte + i, pte_advance_pfn(ptent, i));
 					tlb_flush_pte_range(tlb, addr, nr * PAGE_SIZE);
 					memory_delegation_batch_stat(0, nr, folio_order(folio));
 					pages += nr;

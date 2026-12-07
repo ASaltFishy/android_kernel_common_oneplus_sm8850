@@ -253,8 +253,11 @@ void contpte_set_ptes(struct mm_struct *mm, unsigned long addr,
 	 */
 	VM_WARN_ON(nr == 1);
 
-	if (!mm_is_user(mm))
-		return __set_ptes(mm, addr, ptep, pte, nr);
+	/* Invalid entries cannot form a hardware contiguous mapping.
+	 * Keep range installs such as retained PAGE_NONE protections batched.
+	 */
+	if (!pte_valid(pte) || !mm_is_user(mm))
+		return __set_ptes(mm, addr, ptep, pte_mknoncont(pte), nr);
 
 	end = addr + (nr << PAGE_SHIFT);
 	pfn = pte_pfn(pte);

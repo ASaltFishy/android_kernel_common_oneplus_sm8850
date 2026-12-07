@@ -23,6 +23,7 @@ unsigned int md_bench_batch_pages = 64;
 unsigned int md_bench_folio_order = 4;
 bool md_batch_stats_enabled;
 bool md_bench_folio_adaptive = true;
+bool md_bench_bulk_revoke = true;
 static struct dentry *md_debugfs_root;
 
 u64 md_read_cycles(void)
@@ -613,6 +614,7 @@ static int __init md_debugfs_init(void)
 	md_debugfs_root = debugfs_create_dir("memory_delegation", NULL);
 	debugfs_create_u32("batch_pages", 0600, md_debugfs_root, &md_bench_batch_pages);
 	debugfs_create_u32("folio_order", 0600, md_debugfs_root, &md_bench_folio_order);
+	debugfs_create_bool("bulk_revoke", 0600, md_debugfs_root, &md_bench_bulk_revoke);
 	debugfs_create_bool("folio_adaptive", 0600, md_debugfs_root, &md_bench_folio_adaptive);
 	debugfs_create_bool("batch_stats_enabled", 0600, md_debugfs_root, &md_batch_stats_enabled);
 	debugfs_create_bool("retain_ptes", 0600, md_debugfs_root, &md_bench_retain_ptes);
